@@ -1,0 +1,179 @@
+import os, time, sqlite3, secrets, json, re, threading
+from pathlib import Path
+from datetime import timedelta
+from urllib.request import Request, urlopen
+from contextlib import closing
+from flask import Flask, session, request, send_file, abort, jsonify
+from werkzeug.security import generate_password_hash, check_password_hash
+
+app=Flask(__name__,static_folder=None)
+key=os.getenv("SECRET_KEY","")
+admin=os.getenv("ADMIN_PASSWORD","")
+if len(key)<32 or len(admin)<16 or key==admin:
+    raise RuntimeError("Set distinct SECRET_KEY (32+ characters) and ADMIN_PASSWORD (16+ characters)")
+app.config.update(SECRET_KEY=key,SESSION_COOKIE_SECURE=os.getenv("LOCAL_TEST")!="1",
+    SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",MAX_CONTENT_LENGTH=48000,
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7))
+directory=Path(os.getenv("DATA_DIR","data"))
+directory.mkdir(parents=True,exist_ok=True)
+dbfile=directory/"students.sqlite"
+with closing(sqlite3.connect(dbfile)) as db:
+    db.executescript("""
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE IF NOT EXISTS member(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT UNIQUE,hash TEXT,mentor INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS topic(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER REFERENCES topic(id) ON DELETE CASCADE,author TEXT,role TEXT,body TEXT,ts INTEGER);
+    CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER REFERENCES member(id) ON DELETE CASCADE,staff INTEGER,body TEXT,ts INTEGER,seen INTEGER DEFAULT 0);
+    CREATE INDEX IF NOT EXISTS by_owner ON msg(owner,id);
+    CREATE TABLE IF NOT EXISTS usage(day TEXT,uid INTEGER,n INTEGER,PRIMARY KEY(day,uid));
+    """)
+limits={}
+lock=threading.Lock()
+def limit(k,n):
+    with lock:
+        minute=int(time.time()/60)
+        if limits.get("minute")!=minute:
+            limits.clear()
+            limits["minute"]=minute
+        limits[k]=limits.get(k,0)+1
+        if limits[k]>n:abort(429)
+
+@app.after_request
+def secure(r):
+    r.headers.update({"Cache-Control":"no-store","X-Frame-Options":"DENY","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+    return r
+
+@app.get("/")
+def home():return send_file(Path(__file__).with_name("index.html"))
+
+def provider():
+    if os.getenv("YANDEX_API_KEY") and os.getenv("YANDEX_FOLDER_ID"):return "Yandex AI Studio"
+    return "OpenAI" if os.getenv("OPENAI_API_KEY") else ""
+
+def ask_ai(messages):
+    data=dict(model=os.getenv("OPENAI_MODEL","gpt-4.1-mini"),store=False,max_output_tokens=850,
+      instructions="Ты помощник студентов Взрослого старта. Отвечай на языке пользователя, ясно и по существу. Ты не администратор и не видишь профилей. Не проси личных данных. Не выдумывай факты. При угрозе жизни направь в местную экстренную службу. Технические вопросы можно задать в разделе Поддержка.",
+      input=messages)
+    if provider()=="Yandex AI Studio":
+        model="gpt://"+os.environ["YANDEX_FOLDER_ID"]+"/"+os.getenv("YANDEX_MODEL","yandexgpt-5.1")
+        payload=dict(model=model,max_tokens=850,messages=[dict(role="system",content=data["instructions"])]+messages)
+        req=Request("https://ai.api.cloud.yandex.net/v1/chat/completions",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json","Authorization":"Api-Key "+os.environ["YANDEX_API_KEY"]})
+        with urlopen(req,timeout=35) as res:
+            return json.load(res)["choices"][0]["message"]["content"].strip()
+    req=Request("https://api.openai.com/v1/responses",data=json.dumps(data).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["OPENAI_API_KEY"]})
+    with urlopen(req,timeout=35) as res:
+        obj=json.load(res)
+    return "\n".join(c.get("text") or c.get("refusal","") for m in obj.get("output",[]) for c in m.get("content",[])).strip()
+
+@app.post("/api/<action>")
+def api(action):
+    if request.headers.get("X-Study")!="1" or not request.is_json:abort(403)
+    p=request.get_json()
+    if not isinstance(p,dict):abort(400)
+    def val(k,size):
+        x=p.get(k)
+        if not isinstance(x,str) or not 1<=len(x.strip())<=size:abort(400)
+        return x.strip()
+    def number(k):
+        x=p.get(k)
+        if type(x)!=int or not 0<=x<2**62:abort(400)
+        return x
+    now=int(time.time())
+    isadmin=session.get("staff")==secrets_token
+    uid=session.get("uid",0)
+    with closing(sqlite3.connect(dbfile,timeout=8)) as db,db:
+        db.row_factory=sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        def rows(sql,*args):return [dict(x) for x in db.execute(sql,args)]
+        u=db.execute("SELECT id,name,mentor FROM member WHERE id=?",(uid,)).fetchone()
+        name="admin" if isadmin else u["name"] if u else ""
+        role="Администратор" if isadmin else "Старшекурсник" if u and u["mentor"] else "Студент" if u else "Гость"
+        if action=="state":
+            return dict(name=name,role=role,admin=isadmin,ai=provider())
+        if action=="logout":
+            session.clear()
+            return dict(ok=True)
+        if action in ("register","login"):
+            login=val("name",28).casefold()
+            password=val("password",160)
+            limit(("auth",login),8)
+            limit("allauth",60)
+            if not re.fullmatch(r"[а-яёa-z0-9_-]{3,28}",login):abort(400)
+            if action=="register":
+                limit("signup",12)
+                if len(password)<10 or login in ["admin","администратор","аноним","поддержка","модератор"]:abort(400)
+                try:
+                    new_id=db.execute("INSERT INTO member(name,hash) VALUES(?,?)",(login,generate_password_hash(password))).lastrowid
+                except sqlite3.IntegrityError:abort(409)
+            elif login=="admin":
+                if not secrets.compare_digest(password.encode(),admin.encode()):abort(401)
+                session.clear()
+                session["staff"]=secrets_token
+                session.permanent=True
+                return dict(ok=True)
+            else:
+                found=db.execute("SELECT * FROM member WHERE name=?",(login,)).fetchone()
+                if not found or not check_password_hash(found["hash"],password):abort(401)
+                new_id=found["id"]
+            session.clear()
+            session["uid"]=new_id
+            session.permanent=True
+            return dict(ok=True)
+        if action=="forum":
+            result={}
+            for r in rows("SELECT * FROM topic ORDER BY id"):
+                if not r["parent"]:result[r["id"]]=dict(r,replies=[])
+                else:result[r["parent"]]["replies"].append(r)
+            return dict(items=list(result.values())[::-1])
+        if action=="post":
+            parent=number("parent")
+            if not parent and not name:abort(401)
+            limit(("post",name),12 if name else 30)
+            anon=not name or p.get("anon") is True
+            db.execute("BEGIN IMMEDIATE")
+            if parent and not db.execute("SELECT id FROM topic WHERE id=? AND parent IS NULL",(parent,)).fetchone():abort(400)
+            db.execute("INSERT INTO topic(parent,author,role,body,ts) VALUES(?,?,?,?,?)",(parent or None,"Аноним" if anon else name,"" if anon else role,val("body",1400),now))
+            return dict(ok=True)
+        if not name:abort(401)
+        if action=="delete" and isadmin:
+            db.execute("DELETE FROM topic WHERE id=?",(number("id"),))
+            return dict(ok=True)
+        if action=="members" and isadmin:
+            return dict(items=rows("SELECT id,name,mentor FROM member ORDER BY name"))
+        if action=="mentor" and isadmin:
+            db.execute("UPDATE member SET mentor=1-mentor WHERE id=?",(number("id"),))
+            return dict(ok=True)
+        if action=="inbox" and isadmin:
+            return dict(items=rows("SELECT m.id,m.name,max(s.id) last,sum(s.staff=0 AND s.seen=0) unread FROM member m JOIN msg s ON m.id=s.owner GROUP BY m.id ORDER BY last DESC"))
+        if action in ("thread","send"):
+            owner=number("owner") if isadmin else uid
+            if not db.execute("SELECT id FROM member WHERE id=?",(owner,)).fetchone():abort(400)
+            if action=="send":
+                limit(("support",name),30)
+                db.execute("INSERT INTO msg(owner,staff,body,ts) VALUES(?,?,?,?)",(owner,int(isadmin),val("body",1500),now))
+            db.execute("UPDATE msg SET seen=1 WHERE owner=? AND staff!=? AND seen=0",(owner,int(isadmin)))
+            return dict(items=rows("SELECT id,staff,body,ts FROM msg WHERE owner=? ORDER BY id",owner))
+        if action=="ai":
+            if not provider():abort(503)
+            limit(("ai",name),6)
+            history=p.get("history",[])
+            if not isinstance(history,list) or len(history)>6:abort(400)
+            msgs=[]
+            for x in history:
+                if not isinstance(x,dict) or x.get("role") not in ["user","assistant"] or not isinstance(x.get("content"),str):abort(400)
+                msgs.append({"role":x["role"],"content":x["content"][:1200]})
+            msgs.append(dict(role="user",content=val("body",1500)))
+            day=time.strftime("%Y-%m-%d",time.gmtime())
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM usage WHERE day!=?",(day,))
+            if db.execute("SELECT coalesce(sum(n),0) FROM usage").fetchone()[0]>=int(os.getenv("AI_DAILY_LIMIT","50")):abort(429)
+            db.execute("INSERT INTO usage VALUES(?,?,1) ON CONFLICT(day,uid) DO UPDATE SET n=n+1",(day,uid))
+            if db.execute("SELECT n FROM usage WHERE uid=?",(uid,)).fetchone()[0]>10:abort(429)
+            db.commit()
+            try:reply=ask_ai(msgs)
+            except Exception:abort(502)
+            if not reply:abort(502)
+            return dict(reply=reply)
+    abort(403)
+
+import hmac
+secrets_token=hmac.digest(key.encode(),admin.encode(),"sha256").hex()
