@@ -1,8 +1,9 @@
-import os, time, sqlite3, secrets, json, re, threading
+import os, time, secrets, json, re, threading
 from pathlib import Path
 from datetime import timedelta
 from urllib.request import Request, urlopen
-from contextlib import closing
+import psycopg
+from psycopg.rows import dict_row
 from flask import Flask, session, request, send_file, abort, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -14,15 +15,27 @@ if len(key)<32 or len(admin)<16 or key==admin:
 app.config.update(SECRET_KEY=key,SESSION_COOKIE_SECURE=os.getenv("LOCAL_TEST")!="1",
     SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SAMESITE="Lax",MAX_CONTENT_LENGTH=48000,
     PERMANENT_SESSION_LIFETIME=timedelta(days=7))
-directory=Path(os.getenv("DATA_DIR","data"))
-directory.mkdir(parents=True,exist_ok=True)
-dbfile=directory/"students.sqlite"
-with closing(sqlite3.connect(dbfile)) as db:
-    db.executescript("""
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS member(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT UNIQUE,hash TEXT,mentor INTEGER DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS topic(id INTEGER PRIMARY KEY AUTOINCREMENT,parent INTEGER REFERENCES topic(id) ON DELETE CASCADE,author TEXT,role TEXT,body TEXT,ts INTEGER);
-    CREATE TABLE IF NOT EXISTS msg(id INTEGER PRIMARY KEY AUTOINCREMENT,owner INTEGER REFERENCES member(id) ON DELETE CASCADE,staff INTEGER,body TEXT,ts INTEGER,seen INTEGER DEFAULT 0);
+app.config["SESSION_COOKIE_NAME"]="student_pg_v1"
+
+def connect():
+    params={k:os.getenv("DB_"+k.upper(),"").strip() for k in ("host","user","password")}
+    if not all(params.values()):
+        raise RuntimeError("Set DB_HOST, DB_USER and DB_PASSWORD in Render Environment")
+    try:
+        db=psycopg.connect(**params,dbname="postgres",port=5432,sslmode="require",
+                           connect_timeout=12,row_factory=dict_row,prepare_threshold=None)
+    except psycopg.Error:
+        raise RuntimeError("Postgres unavailable. Check Session pooler settings and database status.") from None
+    return db
+
+with connect() as db:
+    db.execute("""
+    CREATE SCHEMA IF NOT EXISTS student_private;
+    REVOKE ALL ON SCHEMA student_private FROM PUBLIC;
+    SET LOCAL search_path TO student_private;
+    CREATE TABLE IF NOT EXISTS member(id SERIAL PRIMARY KEY,name TEXT UNIQUE,hash TEXT,mentor INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS topic(id SERIAL PRIMARY KEY,parent INTEGER REFERENCES topic(id) ON DELETE CASCADE,author TEXT,role TEXT,body TEXT,ts INTEGER);
+    CREATE TABLE IF NOT EXISTS msg(id SERIAL PRIMARY KEY,owner INTEGER REFERENCES member(id) ON DELETE CASCADE,staff INTEGER,body TEXT,ts INTEGER,seen INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS by_owner ON msg(owner,id);
     CREATE TABLE IF NOT EXISTS usage(day TEXT,uid INTEGER,n INTEGER,PRIMARY KEY(day,uid));
     """)
@@ -80,11 +93,10 @@ def api(action):
     now=int(time.time())
     isadmin=session.get("staff")==secrets_token
     uid=session.get("uid",0)
-    with closing(sqlite3.connect(dbfile,timeout=8)) as db,db:
-        db.row_factory=sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
+    with connect() as db:
+        db.execute("SET LOCAL search_path TO student_private")
         def rows(sql,*args):return [dict(x) for x in db.execute(sql,args)]
-        u=db.execute("SELECT id,name,mentor FROM member WHERE id=?",(uid,)).fetchone()
+        u=db.execute("SELECT id,name,mentor FROM member WHERE id=%s",(uid,)).fetchone()
         name="admin" if isadmin else u["name"] if u else ""
         role="Администратор" if isadmin else "Старшекурсник" if u and u["mentor"] else "Студент" if u else "Гость"
         if action=="state":
@@ -102,8 +114,8 @@ def api(action):
                 limit("signup",12)
                 if len(password)<10 or login in ["admin","администратор","аноним","поддержка","модератор"]:abort(400)
                 try:
-                    new_id=db.execute("INSERT INTO member(name,hash) VALUES(?,?)",(login,generate_password_hash(password))).lastrowid
-                except sqlite3.IntegrityError:abort(409)
+                    new_id=db.execute("INSERT INTO member(name,hash) VALUES(%s,%s) RETURNING id",(login,generate_password_hash(password))).fetchone()["id"]
+                except psycopg.errors.UniqueViolation:abort(409)
             elif login=="admin":
                 if not secrets.compare_digest(password.encode(),admin.encode()):abort(401)
                 session.clear()
@@ -111,7 +123,7 @@ def api(action):
                 session.permanent=True
                 return dict(ok=True)
             else:
-                found=db.execute("SELECT * FROM member WHERE name=?",(login,)).fetchone()
+                found=db.execute("SELECT * FROM member WHERE name=%s",(login,)).fetchone()
                 if not found or not check_password_hash(found["hash"],password):abort(401)
                 new_id=found["id"]
             session.clear()
@@ -129,29 +141,28 @@ def api(action):
             if not parent and not name:abort(401)
             limit(("post",name),12 if name else 30)
             anon=not name or p.get("anon") is True
-            db.execute("BEGIN IMMEDIATE")
-            if parent and not db.execute("SELECT id FROM topic WHERE id=? AND parent IS NULL",(parent,)).fetchone():abort(400)
-            db.execute("INSERT INTO topic(parent,author,role,body,ts) VALUES(?,?,?,?,?)",(parent or None,"Аноним" if anon else name,"" if anon else role,val("body",1400),now))
+            if parent and not db.execute("SELECT id FROM topic WHERE id=%s AND parent IS NULL FOR KEY SHARE",(parent,)).fetchone():abort(400)
+            db.execute("INSERT INTO topic(parent,author,role,body,ts) VALUES(%s,%s,%s,%s,%s)",(parent or None,"Аноним" if anon else name,"" if anon else role,val("body",1400),now))
             return dict(ok=True)
         if not name:abort(401)
         if action=="delete" and isadmin:
-            db.execute("DELETE FROM topic WHERE id=?",(number("id"),))
+            db.execute("DELETE FROM topic WHERE id=%s",(number("id"),))
             return dict(ok=True)
         if action=="members" and isadmin:
             return dict(items=rows("SELECT id,name,mentor FROM member ORDER BY name"))
         if action=="mentor" and isadmin:
-            db.execute("UPDATE member SET mentor=1-mentor WHERE id=?",(number("id"),))
+            db.execute("UPDATE member SET mentor=1-mentor WHERE id=%s",(number("id"),))
             return dict(ok=True)
         if action=="inbox" and isadmin:
-            return dict(items=rows("SELECT m.id,m.name,max(s.id) last,sum(s.staff=0 AND s.seen=0) unread FROM member m JOIN msg s ON m.id=s.owner GROUP BY m.id ORDER BY last DESC"))
+            return dict(items=rows("SELECT m.id,m.name,max(s.id) latest,count(*) FILTER (WHERE s.staff=0 AND s.seen=0) unread FROM member m JOIN msg s ON m.id=s.owner GROUP BY m.id ORDER BY latest DESC"))
         if action in ("thread","send"):
             owner=number("owner") if isadmin else uid
-            if not db.execute("SELECT id FROM member WHERE id=?",(owner,)).fetchone():abort(400)
+            if not db.execute("SELECT id FROM member WHERE id=%s",(owner,)).fetchone():abort(400)
             if action=="send":
                 limit(("support",name),30)
-                db.execute("INSERT INTO msg(owner,staff,body,ts) VALUES(?,?,?,?)",(owner,int(isadmin),val("body",1500),now))
-            db.execute("UPDATE msg SET seen=1 WHERE owner=? AND staff!=? AND seen=0",(owner,int(isadmin)))
-            return dict(items=rows("SELECT id,staff,body,ts FROM msg WHERE owner=? ORDER BY id",owner))
+                db.execute("INSERT INTO msg(owner,staff,body,ts) VALUES(%s,%s,%s,%s)",(owner,int(isadmin),val("body",1500),now))
+            db.execute("UPDATE msg SET seen=1 WHERE owner=%s AND staff!=%s AND seen=0",(owner,int(isadmin)))
+            return dict(items=rows("SELECT id,staff,body,ts FROM msg WHERE owner=%s ORDER BY id",owner))
         if action=="ai":
             if not provider():abort(503)
             limit(("ai",name),6)
@@ -163,11 +174,11 @@ def api(action):
                 msgs.append({"role":x["role"],"content":x["content"][:1200]})
             msgs.append(dict(role="user",content=val("body",1500)))
             day=time.strftime("%Y-%m-%d",time.gmtime())
-            db.execute("BEGIN IMMEDIATE")
-            db.execute("DELETE FROM usage WHERE day!=?",(day,))
-            if db.execute("SELECT coalesce(sum(n),0) FROM usage").fetchone()[0]>=int(os.getenv("AI_DAILY_LIMIT","50")):abort(429)
-            db.execute("INSERT INTO usage VALUES(?,?,1) ON CONFLICT(day,uid) DO UPDATE SET n=n+1",(day,uid))
-            if db.execute("SELECT n FROM usage WHERE uid=?",(uid,)).fetchone()[0]>10:abort(429)
+            db.execute("LOCK TABLE usage IN EXCLUSIVE MODE")
+            db.execute("DELETE FROM usage WHERE day!=%s",(day,))
+            if db.execute("SELECT coalesce(sum(n),0) AS total FROM usage").fetchone()["total"]>=int(os.getenv("AI_DAILY_LIMIT","50")):abort(429)
+            db.execute("INSERT INTO usage VALUES(%s,%s,1) ON CONFLICT(day,uid) DO UPDATE SET n=usage.n+1",(day,uid))
+            if db.execute("SELECT n FROM usage WHERE uid=%s",(uid,)).fetchone()["n"]>10:abort(429)
             db.commit()
             try:reply=ask_ai(msgs)
             except Exception:abort(502)
