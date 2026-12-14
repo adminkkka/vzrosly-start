@@ -72,13 +72,29 @@ def ask_ai(messages):
             "Не запрашивай личные данные. У тебя нет доступа к аккаунтам или базе. "
             "На сайте есть планировщик, подбор рецептов, тренажёр, разделы «Пауза при тревоге», «Форум» и «Поддержка». "
             "На сайте 150 рецептов. В разделе «Рецепты» можно ввести продукты через запятую и включить «Только из моих продуктов». В «Планировщике» есть календарь, привычки и таймер. Для техподдержки нужен вход. Не обещай совершать действия за студента. Не ставь диагнозы. При угрозе жизни направь в местную экстренную службу.")
-    payload=dict(model="@cf/google/gemma-4-26b-a4b-it",max_completion_tokens=850,stream=False,
+    payload=dict(max_completion_tokens=850,stream=False,
                  messages=[dict(role="system",content=prompt)]+messages)
-    req=Request(f"https://api.cloudflare.com/client/v4/accounts/{cf_account()}/ai/v1/chat/completions",data=json.dumps(payload).encode(),
-        headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_AI_TOKEN"].strip()})
-    with urlopen(req,timeout=35) as res:
-        obj=json.load(res)
-        return obj.get("result",obj)["choices"][0]["message"]["content"].strip()
+    req=Request(f"https://api.cloudflare.com/client/v4/accounts/{cf_account()}/ai/run/@cf/google/gemma-4-26b-a4b-it",data=json.dumps(payload).encode(),
+        headers={"User-Agent":"VzroslyStart/1.0","Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_AI_TOKEN"].strip()})
+    try:
+        with urlopen(req,timeout=35) as res:
+            obj=json.load(res)
+    except HTTPError as exc:
+        try:
+            data=json.loads(exc.read(16384))
+            code=str(data["errors"][0]["code"])
+            if not re.fullmatch(r"[0-9]{1,9}",code):code="unknown"
+        except Exception:
+            code="unknown"
+        app.logger.warning("CF_AI http=%s code=%s",exc.code,code)
+        raise
+    result=obj.get("result") or obj
+    reply=result.get("response")
+    if not reply and result.get("choices"):
+        reply=result["choices"][0]["message"].get("content")
+    if isinstance(reply,str) and reply.strip():
+        return reply.strip()
+    app.logger.warning("CF_AI empty_response")
 
 @app.post("/api/<action>")
 def api(action):
@@ -185,7 +201,9 @@ def api(action):
             db.commit()
             try:reply=ask_ai(msgs)
             except HTTPError as e:abort(429 if e.code==429 else 502)
-            except Exception:abort(502)
+            except Exception as exc:
+                app.logger.warning("CF_AI exception=%s",type(exc).__name__)
+                abort(502)
             if not reply:abort(502)
             return dict(reply=reply)
     abort(403)
