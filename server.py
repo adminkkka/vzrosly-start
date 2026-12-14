@@ -58,24 +58,27 @@ def secure(r):
 @app.get("/")
 def home():return send_file(Path(__file__).with_name("index.html"))
 
+def cf_account():
+    return os.getenv("CF_ACCOUNT_ID","").strip()
+
 def provider():
-    if os.getenv("YANDEX_API_KEY") and os.getenv("YANDEX_FOLDER_ID"):return "Yandex AI Studio"
-    return "OpenAI" if os.getenv("OPENAI_API_KEY") else ""
+    if re.fullmatch(r"[a-fA-F0-9]{32}",cf_account()) and os.getenv("CF_AI_TOKEN","").strip():
+        return "Cloudflare Workers AI (Google Gemma 4)"
+    return ""
 
 def ask_ai(messages):
-    data=dict(model=os.getenv("OPENAI_MODEL","gpt-4.1-mini"),store=False,max_output_tokens=850,
-      instructions="Ты помощник студентов Взрослого старта. Отвечай на языке пользователя, ясно и по существу. Ты не администратор и не видишь профилей. Не проси личных данных. Не выдумывай факты. При угрозе жизни направь в местную экстренную службу. Технические вопросы можно задать в разделе Поддержка.",
-      input=messages)
-    if provider()=="Yandex AI Studio":
-        model="gpt://"+os.environ["YANDEX_FOLDER_ID"]+"/"+os.getenv("YANDEX_MODEL","yandexgpt-5.1")
-        payload=dict(model=model,max_tokens=850,messages=[dict(role="system",content=data["instructions"])]+messages)
-        req=Request("https://ai.api.cloud.yandex.net/v1/chat/completions",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json","Authorization":"Api-Key "+os.environ["YANDEX_API_KEY"]})
-        with urlopen(req,timeout=35) as res:
-            return json.load(res)["choices"][0]["message"]["content"].strip()
-    req=Request("https://api.openai.com/v1/responses",data=json.dumps(data).encode(),headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["OPENAI_API_KEY"]})
+    prompt=("Ты помощник студентов сайта «Взрослый старт». Отвечай на русском, если не просят другой язык. "
+            "Предлагай конкретные шаги и примеры, уточняй недостающие условия. Не выдумывай факты. "
+            "Не запрашивай личные данные. У тебя нет доступа к аккаунтам или базе. "
+            "На сайте есть планировщик, подбор рецептов, тренажёр, разделы «Пауза при тревоге», «Форум» и «Поддержка». "
+            "На сайте 150 рецептов. В разделе «Рецепты» можно ввести продукты через запятую и включить «Только из моих продуктов». В «Планировщике» есть календарь, привычки и таймер. Для техподдержки нужен вход. Не обещай совершать действия за студента. Не ставь диагнозы. При угрозе жизни направь в местную экстренную службу.")
+    payload=dict(model="@cf/google/gemma-4-26b-a4b-it",max_completion_tokens=850,stream=False,
+                 messages=[dict(role="system",content=prompt)]+messages)
+    req=Request(f"https://api.cloudflare.com/client/v4/accounts/{cf_account()}/ai/v1/chat/completions",data=json.dumps(payload).encode(),
+        headers={"Content-Type":"application/json","Authorization":"Bearer "+os.environ["CF_AI_TOKEN"].strip()})
     with urlopen(req,timeout=35) as res:
         obj=json.load(res)
-    return "\n".join(c.get("text") or c.get("refusal","") for m in obj.get("output",[]) for c in m.get("content",[])).strip()
+        return obj.get("result",obj)["choices"][0]["message"]["content"].strip()
 
 @app.post("/api/<action>")
 def api(action):
@@ -181,10 +184,12 @@ def api(action):
             if db.execute("SELECT n FROM usage WHERE uid=%s",(uid,)).fetchone()["n"]>10:abort(429)
             db.commit()
             try:reply=ask_ai(msgs)
+            except HTTPError as e:abort(429 if e.code==429 else 502)
             except Exception:abort(502)
             if not reply:abort(502)
             return dict(reply=reply)
     abort(403)
 
 import hmac
+from urllib.error import HTTPError
 secrets_token=hmac.digest(key.encode(),admin.encode(),"sha256").hex()
